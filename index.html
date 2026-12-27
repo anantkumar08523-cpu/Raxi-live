@@ -570,12 +570,65 @@ function loadState() {
 }
 function saveState() {
   try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+  syncAccount();
+}
+
+/* ---------- per-account store (logout ke baad bhi har account ka data save rehta hai) ---------- */
+const ACCTS_KEY = 'raxiwin_accounts_v1';
+const ACCOUNT_KEYS = Object.keys(DEFAULTS).filter(k => k !== 'loggedIn' && k !== 'lang');
+function loadAccounts() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ACCTS_KEY));
+    if (raw && typeof raw === 'object') return raw;
+  } catch (e) {}
+  return {};
+}
+function saveAccounts(a) {
+  try { localStorage.setItem(ACCTS_KEY, JSON.stringify(a)); } catch (e) {}
+}
+function acctId() {
+  const accs = loadAccounts();
+  const p = String(state.phone || '').trim();
+  const e = String(state.email || '').trim();
+  if (p && accs[p]) return p;
+  if (e && accs[e]) return e;
+  return e || p;
+}
+function snapshotAccount() {
+  const rec = {};
+  ACCOUNT_KEYS.forEach(k => { rec[k] = JSON.parse(JSON.stringify(state[k] === undefined ? DEFAULTS[k] : state[k])); });
+  return rec;
+}
+function syncAccount() {
+  try {
+    if (!state.loggedIn) return;
+    const id = acctId(); if (!id) return;
+    const accs = loadAccounts();
+    const prev = accs[id] || {};
+    accs[id] = Object.assign({}, prev, snapshotAccount());
+    saveAccounts(accs);
+  } catch (e) {}
+}
+function restoreAccount(rec) {
+  const lang = state.lang || 'en';
+  const base = JSON.parse(JSON.stringify(DEFAULTS));
+  Object.keys(rec || {}).forEach(k => {
+    if (k === '_pwd' || !(k in base)) return;
+    base[k] = JSON.parse(JSON.stringify(rec[k]));
+  });
+  base.lang = lang;
+  state = base;
+}
+function fakePhoneFromEmail(e) {
+  let h = 0; const s = String(e || '');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return '98' + String(h % 100000000).padStart(8, '0');
 }
 function resetUser() {
   const keep = { lang: state.lang };
   state = JSON.parse(JSON.stringify(DEFAULTS));
   state.lang = keep.lang;
-  saveState();
+  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
 }
 
 /* ---------- i18n (core labels) ---------- */
@@ -660,16 +713,32 @@ function stampLogin() {
   return t;
 }
 function login(phone, pwd) {
+  const id = String(phone == null ? '' : phone).trim();
+  const accs = loadAccounts();
+  const rec = accs[id];
+  const lang = state.lang || 'en';
+  if (rec) restoreAccount(rec);
+  else state = JSON.parse(JSON.stringify(DEFAULTS));
+  state.lang = lang;
   state.loggedIn = true;
-  state.phone = phone;
-  if (!state.name) state.name = 'User' + String(phone).slice(-4);
-  state.uid = sixDigitFrom('uid|' + phone);
-  state.inviteCode = sixDigitFrom('inv|' + phone);
+  if (/^[0-9]{10}$/.test(id)) {
+    state.phone = id;
+  } else {
+    state.email = id;
+    if (!state.phone) state.phone = fakePhoneFromEmail(id);
+  }
+  if (!state.name) state.name = 'User' + String(state.phone).slice(-4);
+  state.uid = state.uid || sixDigitFrom('uid|' + state.phone);
+  state.inviteCode = state.inviteCode || sixDigitFrom('inv|' + state.phone);
   stampLogin();
   ensureIds();
+  const cur = loadAccounts();
+  cur[id] = Object.assign({}, cur[id] || {}, snapshotAccount());
+  if (pwd) cur[id]._pwd = String(pwd);
+  saveAccounts(cur);
   saveState();
 }
-function logout() { resetUser(); go('/'); }
+function logout() { syncAccount(); resetUser(); go('/'); }
 
 /* ---------- router ---------- */
 const ROUTES = {}; // registered by pages
@@ -1052,8 +1121,9 @@ function doLogin() {
   if (authTab === 'phone' && !/^[0-9]{10}$/.test(id)) { err.textContent = 'Please enter a valid 10-digit phone number'; return; }
   if (authTab === 'email' && !/^\S+@\S+\.\S+$/.test(id)) { err.textContent = 'Please enter a valid email address'; return; }
   if (pwd.length < 6) { err.textContent = 'Password must be at least 6 characters'; return; }
-  login(authTab === 'phone' ? id : '98' + String(rand(900000000) + 100000000), pwd);
-  if (authTab === 'email') state.email = id;
+  const acc = loadAccounts()[id];
+  if (acc && acc._pwd && acc._pwd !== pwd) { err.textContent = 'Incorrect password'; return; }
+  login(id, pwd);
   saveState();
   toast('Logged in: ' + state.lastLogin);
   go('/');
@@ -1099,6 +1169,8 @@ function doRegister() {
   if (pwd.length < 6) { err.textContent = 'Password must be at least 6 characters'; return; }
   if (pwd !== pwd2) { err.textContent = 'Passwords do not match'; return; }
   if (!agree) { err.textContent = 'Please agree to the Terms & Privacy Policy'; return; }
+  const existing = loadAccounts()[p];
+  if (existing && existing._pwd) { err.textContent = 'This number is already registered. Please log in.'; return; }
   login(p, pwd);
   saveState();
   toast('Registered successfully');
@@ -3857,6 +3929,10 @@ document.addEventListener('visibilitychange', function () {
 });
 window.addEventListener('pageshow', function (e) { if (e.persisted) refreshLoginStamp(); });
 window.addEventListener('focus', function () { if (state.loggedIn && !document.hidden) refreshLoginStamp(); });
+/* Tab band / app background jane par bhi account ka data pakka save */
+window.addEventListener('pagehide', function () { if (state.loggedIn) syncAccount(); });
+window.addEventListener('beforeunload', function () { if (state.loggedIn) syncAccount(); });
+document.addEventListener('visibilitychange', function () { if (document.hidden && state.loggedIn) syncAccount(); });
 
 </script>
 </body>
